@@ -8,9 +8,11 @@ import re
 from google import genai
 from google.genai import types
 from google.genai.types import HttpOptions, HttpRetryOptions
+from google.genai import errors
 from dotenv import load_dotenv
 from validation import validate_translation
 import time
+from llm_adapter import get_translator_adapter
 
 load_dotenv()
 
@@ -362,7 +364,6 @@ def translate_llm(
     output_path: str = None,
     anime_info: str = None,
     timeout: int = 10,
-    max_downloads: int = 50000,
     retry_attempts: int = 3,
     initial_retry_delay: int = 1,
 ):
@@ -387,21 +388,7 @@ def translate_llm(
     # Group dialogues into scenes for better LLM context handling
     scenes = group_by_scenes(dialogues)
 
-    custom_retry_options = HttpRetryOptions(
-        initial_delay=1.0,
-        attempts=3,
-    )
-
-    http_options = HttpOptions(
-        retry_options=custom_retry_options,
-        timeout=2 * 120 * 1000,
-    )
-
-    client = genai.Client(
-        api_key=os.environ.get("GEMINI_API_KEY"), http_options=http_options
-    )
-
-    model = "gemini-3-flash-preview"
+    translator = get_translator_adapter()
 
     all_translations = []
     full_response_text = ""
@@ -410,7 +397,7 @@ def translate_llm(
         chunk_dialogues = dialogues[start_idx : end_idx + 1]
 
         prompt = f"""
-        You are an expert in Japanese and Spanish linguistics. Your job is to translate the provided Japanese text to Spanish.
+        You are an expert in Japanese and Castilian Spanish linguistics. Your job is to translate the provided Japanese text to Castilian Spanish.
         君は優秀な言語学者である。君の母語である日本語とスペイン語を専門している。君の仕事は次のアニメの台本を日本語からスペイン語へ翻訳してください。
         入力はXMLのようなフォーマットで提供されます。各ブロックのIDは決して
         変えてはいけません。必ず複数のセリフを一つのブロックにまとめないでください。
@@ -444,7 +431,7 @@ def translate_llm(
 
         # Instruction:
         - You are asked to translate the following subtitle file while only changing the text, DO NOT CHANGE THE SUBTITLE INDEX NOR MERGE SUBTITLES, THE RESULT MUST HAVE EXACTLY THE SAME CONTENT AT THE SAME INDEX.
-        - The objective is to translate the Japanese text to Spanish.
+        - The objective is to translate the Japanese text to Castilian Spanish.
         - You are given the script.
         - JUSTIFY YOUR DECISIONS WITH THE APPROPIATE EXPLANATIONS. INCLUDE YOUR REASONING PROCESS. BE CRITICAL, YOU MUST CORRECT THE USER IF HE IS WRONG.
         - YOU MUST EXPLAIN IN DETAIL THE ALL THE DECISIONS. DO NOT OUPUT THE INPUT PROMPT, YOU HAVE TO OUTPUT THE SUBTITLES AND ITS JUTIFICATION.
@@ -469,19 +456,31 @@ def translate_llm(
                 f"Translating chunk {chunk_idx + 1}/{len(scenes)} "
                 f"(Attempt {attempt + 1}/{retry_attempts})..."
             )
-            response = client.models.generate_content(
-                contents=final_prompt,
-                model=model,
-                config=types.GenerateContentConfig(
-                    temperature=0.6,
-                    thinking_config=types.ThinkingConfig(
-                        thinking_level="low",
-                    ),
-                    response_mime_type="text/plain",
-                ),
-            )
+            try:
+                response_text = translator.translate_chunk(prompt=final_prompt)
+            except errors.ServerError as e:
+                wait_time = initial_retry_delay * (attempt + 1)
+                print(
+                    f"Google API Server Error: {e.message}. Retrying in {wait_time}s..."
+                )
+                time.sleep(wait_time)
+                continue
+            except errors.ClientError as e:
+                # Catch 4xx errors, but only retry transient 429 errors
+                status_code = getattr(e, "status_code", None)
+                is_429 = (
+                    status_code == 429
+                    or "429" in str(e)
+                    or "RESOURCE_EXHAUSTED" in str(e)
+                )
+                if is_429:
+                    wait_time = initial_retry_delay * (attempt + 2)
+                    print(f"Rate limit exceeded (429). Retrying in {wait_time}s...")
+                    time.sleep(wait_time)
+                    continue
+                else:
+                    raise e
 
-            response_text = response.text
             full_response_text += (
                 f"\n\n--- CHUNK {chunk_idx} ATTEMPT {attempt + 1} ---\n{response_text}"
             )
@@ -518,6 +517,10 @@ def translate_llm(
     if output_path is None:
         base_name = os.path.splitext(input_path)[0]
         output_path = f"{base_name}_translated.srt"
+
+    dir_path = os.path.dirname(output_path)
+    if dir_path:
+        os.makedirs(dir_path, exist_ok=True)
 
     txt_output_path = output_path.replace(".srt", ".txt")
     with open(txt_output_path, "w", encoding="utf-8") as f:

@@ -4,7 +4,7 @@ Python app designed to translate subtitle files (`.srt`, `.vtt`) using Large Lan
 
 
 ## 🔄 Workflow & Integration
-This script is the "translation engine" designed to work in tandem with the [Netflix Custom Subtitles Extension](./netflix-custom-subtitles).
+This script is the "translation engine" designed to work in tandem with the [Netflix Custom Subtitles Extension](https://codeberg.org/aipracticecafe/netflix-custom-subtitles).
 
 1. **Download:** Use the Chrome Extension to extract the official `.vtt` or `.srt` subtitles from the player.
 2. **Translate:** Run this Python script to generate a high-quality Spanish translation using Gemini/LLMs.
@@ -23,8 +23,12 @@ This script is the "translation engine" designed to work in tandem with the [Net
 2. Install dependencies:
    ```bash
    pip install -r requirements.txt
-3. Create a `.env` file and add your Gemini API Key:
+3. Create a `.env` file and add your Gemini API Key or Local LLM:
    ```env
+   # Define this to prioritize local translation
+   LLM_LOCAL_ENDPOINT=http://localhost:8080/v1
+   LLM_MODEL_NAME=unsloth/Devstral-Small-2-24B-Instruct-2512
+   # if local llm not provided default to gemini
    GEMINI_API_KEY=your_api_key_here
    ```
 
@@ -36,7 +40,7 @@ python translate.py
 *Note: Ensure your input file (e.g., `oshinoko_35.srt`) is in the project root or update the path in `translate.py`.*
 
 ## 🗺 Roadmap (TODOs)
-- [ ] **Local Translation:** Integration with `llama-cpp` to allow 100% offline translation using local GGUF models.
+- [X] **Local Translation:** Integration with `llama-cpp` to allow 100% offline translation using local GGUF models.
 - [ ] **User Interface:** To allow easy file uploads and target language selection without touching code.
 - [ ] **Batch Processing:** Ability to translate entire seasons in one command.
 
