@@ -1,82 +1,15 @@
 import csv
 import os
 from pathlib import Path
-from tqdm import tqdm
-import demoji
-import neologdn
 import re
-from google import genai
-from google.genai import types
-from google.genai.types import HttpOptions, HttpRetryOptions
 from google.genai import errors
 from dotenv import load_dotenv
 from validation import validate_translation
 import time
 from llm_adapter import get_translator_adapter
+from subs_processor import get_subtitle_parser
 
 load_dotenv()
-
-
-def convert_time(timestamp: str = None) -> float:
-    """Convert time of format 00:01:42,930 (SRT) or 00:01:42.930 (VTT)
-    to seconds and miliseconds.
-
-    Args:
-        timestamp (str, optional): time in str. Defaults to None.
-
-    Returns:
-        float: seconds from the time str
-    """
-    # Replace VTT separator
-    timestamp = timestamp.replace(".", ",")
-    parts = timestamp.split(",")
-    hours_minutes_seconds = parts[0].split(":")
-    milliseconds = parts[1]
-
-    hours = float(hours_minutes_seconds[0])
-    minutes = float(hours_minutes_seconds[1])
-    seconds = float(hours_minutes_seconds[2])
-
-    total_seconds = hours * 3600 + minutes * 60 + seconds + float(milliseconds) / 1000.0
-    return total_seconds
-
-
-def extract_main_text(line: str = None, remove_brackets: bool = False) -> str:
-    """Normalize text.
-
-    Args:
-        line (str, optional): text to normalize. Defaults to None.
-        remove_brackets (bool, optional): If True, removes parentheses and
-            their contents. Defaults to False to preserve speaker context
-            for LLM translation.
-
-    Returns:
-        str: cleaned text
-    """
-    text = line.strip()
-    text = list(filter(lambda line: line != "", text))
-
-    text = "".join(text)
-
-    text = text.translate(
-        str.maketrans({"\n": "", "\t": "", "\r": "", "\u3000": "", "《": "", "》": ""})
-    )
-
-    text = re.sub(r"http?://[\w/:%#$&\?~\.=\+\-]+", "", text)
-    text = re.sub(r"https?://[\w/:%#$&\?~\.=\+\-]+", "", text)
-
-    text = demoji.replace(string=text, repl="")
-
-    text = neologdn.normalize(text)
-
-    text = text.lower()
-
-    if remove_brackets:
-        pattern = r"\([^()]*\)"
-
-        text = re.sub(pattern, "", text)
-
-    return text
 
 
 def format_time(seconds: float) -> str:
@@ -88,107 +21,6 @@ def format_time(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
-def parse_lines(lines: list = None) -> list[list[float, float, str]]:
-    """From a list of lines of a str file, get a list with elements containing (start_time, end_time, dialogue)
-
-    str format is like this:
-        2
-        00:01:42,930 --> 00:01:48,600
-        《レイ：魔法とは　この世界における
-        最先端技術である。
-    Returns:
-        start_time,end_time,text
-        3.4,7.57,﻿0レイ:王立学院を舞台に0人の王子様との恋を楽しむ
-
-
-    Args:
-        lines (list, optional): _description_. Defaults to None.
-
-    Returns:
-        list[[float, float, str]]: a list containing the formated lines of the subtitle file.
-    """
-    dialogues = []
-    start_time = None
-    end_time = None
-    current_dialogue = []
-
-    for line in tqdm(lines, "formatting the str file"):
-        line = line.strip()
-
-        if line.isdigit():
-            if start_time is not None and end_time is not None:
-                dialogues.append((start_time, end_time, "".join(current_dialogue)))
-                current_dialogue = []
-
-        elif "-->" in line:
-            start, end = line.split("-->")
-            start = start.strip()
-            end = end.strip()
-            start_time = convert_time(start)
-            end_time = convert_time(end)
-
-        elif line:
-            current_dialogue.append(extract_main_text(line))
-
-    if start_time is not None and end_time is not None:
-        dialogues.append((start_time, end_time, "".join(current_dialogue)))
-
-    return dialogues
-
-
-def parse_lines_vtt(lines: list = None) -> list[list[float, float, str]]:
-    """Parse a list of lines from a VTT file, removing headers and tags.
-
-    Args:
-        lines (list, optional): lines of the vtt file. Defaults to None.
-
-    Returns:
-        list[[float, float, str]]: list of (start_time, end_time, text)
-    """
-    dialogues = []
-    start_time = None
-    end_time = None
-    current_dialogue = []
-    start_parsing = False
-
-    for line in tqdm(lines, "formatting the vtt file"):
-        line = line.strip()
-
-        # Skip VTT header until the first subtitle
-        if not start_parsing:
-            if line == "1":
-                start_parsing = True
-            else:
-                continue
-
-        if line.isdigit():
-            if start_time is not None and end_time is not None:
-                dialogue_str = "".join(current_dialogue)
-                dialogues.append((start_time, end_time, dialogue_str))
-                current_dialogue = []
-
-        elif "-->" in line:
-            start, end = line.split("-->")
-            start = start.strip()
-
-            end = end.strip().split(" ")[0]
-
-            start_time = convert_time(start)
-            end_time = convert_time(end)
-
-        elif line:
-            cleaned_line = re.sub(r"<[^>]+>", "", line)
-            cleaned_line = cleaned_line.replace("&lrm;", "")
-
-            current_dialogue.append(extract_main_text(cleaned_line))
-
-    if start_time is not None and end_time is not None:
-        dialogue_str = "".join(current_dialogue)
-        dialogues.append((start_time, end_time, dialogue_str))
-
-    return dialogues
-
-
 def str_2_csv(
     input_path: str = None,
     output_path: str = None,
@@ -196,16 +28,12 @@ def str_2_csv(
     num_characters: int = 4,
 ) -> str:
     """Given the path of a subtitle file, outputs the csv cleaned version.
-    Supports both .srt and .vtt extensions. In case of use for labeling,
-    it adds the character column.
 
-    Args:
-        path (str, optional): path of the str file. Defaults to None.
-        output_path (str, optional): path to output the csv file. Defaults to None.
-        cropping (bool, optional): if the file is going to be used for cropping,
-        then we want to include the column of characters. Defaults to False.
-        num_characters (int, optional): min length of the text. Defaults to 4.
-
+    Parameters:
+        input_path (str): Path of the subtitle file.
+        output_path (str): Path to output the CSV file.
+        cropping (bool): Includes character column when True.
+        num_characters (int): Minimum character length filter for lines.
     """
     if not input_path:
         raise ValueError("input_path must be provided.")
@@ -215,10 +43,9 @@ def str_2_csv(
     with open(input_file, "r", encoding="utf-8") as file:
         lines = file.readlines()
 
-    if input_file.suffix.lower() == ".vtt":
-        dialogues = parse_lines_vtt(lines)
-    else:
-        dialogues = parse_lines(lines)
+    # Dynamic parsing resolution using our new processor
+    parser = get_subtitle_parser(input_file.suffix)
+    dialogues = parser.parse_lines(lines)
 
     filename = input_file.stem
     csv_filename = f"{output_path}/{filename}.csv"
@@ -380,10 +207,8 @@ def translate_llm(
     with open(input_file, "r", encoding="utf-8") as file:
         lines = file.readlines()
 
-    if input_file.suffix.lower() == ".vtt":
-        dialogues = parse_lines_vtt(lines)
-    else:
-        dialogues = parse_lines(lines)
+    parser = get_subtitle_parser(input_file.suffix)
+    dialogues = parser.parse_lines(lines)
 
     # Group dialogues into scenes for better LLM context handling
     scenes = group_by_scenes(dialogues)
@@ -398,7 +223,8 @@ def translate_llm(
 
         prompt = f"""
         You are an expert in Japanese and Castilian Spanish linguistics. Your job is to translate the provided Japanese text to Castilian Spanish.
-        君は優秀な言語学者である。君の母語である日本語とスペイン語を専門している。君の仕事は次のアニメの台本を日本語からスペイン語へ翻訳してください。
+        DO NOT USE LATIN SPANISH.可愛いという単語の翻訳は"linda"ではなくて"adorable"です。
+        君は優秀な言語学者である。君の母語である日本語とスペイン語を専門している。君の仕事は次のアニメの台本を日本語からスペイン語（スペインのスペイン語で中南米のスペイン語ではない）へ翻訳してください。
         入力はXMLのようなフォーマットで提供されます。各ブロックのIDは決して
         変えてはいけません。必ず複数のセリフを一つのブロックにまとめないでください。
         少し不自然になっても翻訳は必ず同じ内容を同じIDのブロックに書いてください。
@@ -427,7 +253,7 @@ def translate_llm(
         {anime_info if anime_info else ""}
 
         For the translation you must remain faithful to the original text keeping the original nuance as much as possible, if there are some words that can't be easily translated you must include in brackets a brief explanation bellow the subtitles.
-        The names must be kept as their pronunciations if no clear equivalent exists.
+        The names must be kept as their pronunciations if no clear equivalent exists. All the pronouns used in Japanese like "chan", "san" and other concepts like "Senpai" and "kouhai" must be kept in this way just written in romaji.
 
         # Instruction:
         - You are asked to translate the following subtitle file while only changing the text, DO NOT CHANGE THE SUBTITLE INDEX NOR MERGE SUBTITLES, THE RESULT MUST HAVE EXACTLY THE SAME CONTENT AT THE SAME INDEX.
