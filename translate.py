@@ -17,6 +17,53 @@ from llm_adapter import get_translator_adapter
 load_dotenv()
 
 
+def load_existing_progress(txt_path: str) -> dict[int, list[str]]:
+    """Reads the progress from the existing .txt file if it exists.
+
+    Args:
+        txt_path (str): The path to the .txt translation state file.
+
+    Returns:
+        dict[int, list[str]]: A mapping of chunk index to its successfully
+                              translated list of subtitle strings.
+    """
+    if not os.path.exists(txt_path):
+        return {}
+
+    with open(txt_path, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    chunks_data = {}
+    # Split text blocks by our designated success delimiter
+    parts = re.split(r"--- CHUNK (\d+) SUCCESS ---", content)
+
+    # re.split with capture groups returns:
+    # [pre_text, chunk_idx_1, chunk_content_1, chunk_idx_2, chunk_content_2...]
+    if len(parts) > 1:
+        for i in range(1, len(parts), 2):
+            chunk_idx = int(parts[i])
+            chunk_text = parts[i + 1]
+
+            # Parse out XML subtitle blocks within this chunk
+            match = re.search(
+                r"### SUBTITLES ###(.*?)### END ###",
+                chunk_text,
+                re.DOTALL,
+            )
+            if match:
+                subs_content = match.group(1).strip()
+            else:
+                subs_content = chunk_text.strip()
+
+            pattern = r"<block id=(\d+)>(.*?)</block>"
+            matches = re.findall(pattern, subs_content, re.DOTALL)
+            matches.sort(key=lambda x: int(x[0]))
+            chunk_translations = [t.strip() for _, t in matches]
+            chunks_data[chunk_idx] = chunk_translations
+
+    return chunks_data
+
+
 def convert_time(timestamp: str = None) -> float:
     """Convert time of format 00:01:42,930 (SRT) or 00:01:42.930 (VTT)
     to seconds and miliseconds.
@@ -385,8 +432,19 @@ def translate_llm(
     else:
         dialogues = parse_lines(lines)
 
+    if output_path is None:
+        base_name = os.path.splitext(input_path)[0]
+        output_path = f"{base_name}_translated.srt"
+
+    txt_output_path = output_path.replace(".srt", ".txt")
+    dir_path = os.path.dirname(output_path)
+    if dir_path:
+        os.makedirs(dir_path, exist_ok=True)
+
     # Group dialogues into scenes for better LLM context handling
     scenes = group_by_scenes(dialogues)
+
+    existing_progress = load_existing_progress(txt_output_path)
 
     translator = get_translator_adapter()
 
@@ -395,6 +453,23 @@ def translate_llm(
 
     for chunk_idx, (start_idx, end_idx) in scenes.items():
         chunk_dialogues = dialogues[start_idx : end_idx + 1]
+
+        # Resume state
+        if chunk_idx in existing_progress:
+            chunk_translations = existing_progress[chunk_idx]
+            if len(chunk_translations) == len(chunk_dialogues):
+                print(
+                    f"Chunk {chunk_idx + 1}/{len(scenes)} "
+                    "already translated. Resuming..."
+                )
+                all_translations.extend(chunk_translations)
+                continue
+            else:
+                print(
+                    f"Chunk {chunk_idx + 1} has mismatched block count "
+                    f"({len(chunk_translations)} vs {len(chunk_dialogues)}). "
+                    "Re-translating..."
+                )
 
         prompt = f"""
         You are an expert in Japanese and Castilian Spanish linguistics. Your job is to translate the provided Japanese text to Castilian Spanish.
@@ -499,6 +574,11 @@ def translate_llm(
                 matches = re.findall(pattern, subs_content, re.DOTALL)
                 matches.sort(key=lambda x: int(x[0]))
                 chunk_translations = [text.strip() for _, text in matches]
+
+                # append chunk
+                with open(txt_output_path, "a", encoding="utf-8") as f:
+                    f.write(f"\n\n--- CHUNK {chunk_idx} SUCCESS ---\n{response_text}\n")
+
                 valid_translation = True
                 break
             else:
@@ -513,18 +593,6 @@ def translate_llm(
             chunk_translations = [diag[-1] for diag in chunk_dialogues]
 
         all_translations.extend(chunk_translations)
-
-    if output_path is None:
-        base_name = os.path.splitext(input_path)[0]
-        output_path = f"{base_name}_translated.srt"
-
-    dir_path = os.path.dirname(output_path)
-    if dir_path:
-        os.makedirs(dir_path, exist_ok=True)
-
-    txt_output_path = output_path.replace(".srt", ".txt")
-    with open(txt_output_path, "w", encoding="utf-8") as f:
-        f.write(full_response_text)
 
     translation_2_str(all_translations, dialogues, output_path)
 
