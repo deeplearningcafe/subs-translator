@@ -237,6 +237,7 @@ def translate_llm(
     input_path: str,
     output_path: str = None,
     anime_info: str = None,
+    glossary: dict[str, str] | list[dict[str, str]] | None = None,
     timeout: int = 10,
     retry_attempts: int = 3,
     initial_retry_delay: int = 1,
@@ -296,59 +297,7 @@ def translate_llm(
                     "Re-translating..."
                 )
 
-        prompt = f"""
-        You are an expert in Japanese and Castilian Spanish linguistics. Your job is to translate the provided Japanese text to Castilian Spanish.
-        DO NOT USE LATIN SPANISH.可愛いという単語の翻訳は"linda"ではなくて"adorable"です。
-        君は優秀な言語学者である。君の母語である日本語とスペイン語を専門している。君の仕事は次のアニメの台本を日本語からスペイン語（スペインのスペイン語で中南米のスペイン語ではない）へ翻訳してください。
-        入力はXMLのようなフォーマットで提供されます。各ブロックのIDは決して
-        変えてはいけません。必ず複数のセリフを一つのブロックにまとめないでください。
-        少し不自然になっても翻訳は必ず同じ内容を同じIDのブロックに書いてください。
-
-        これは入力と出力の例だ:
-        Input:
-        ```
-        <block id=284>当初
-        レイヤーの皆様には</block>
-        <block id=285>「東京ブレイド」の
-        衣装での撮影と</block>
-        <block id=286>お伝えしていたのですが</block>
-        <block id=287>直前になって変更
-        多大な迷惑をかけました</block>
-        ```
-        Output:
-        ```
-        ### SUBTITLES ###
-        <block id=284>Al principio, a todos los cosplayers...</block>
-        <block id=285>se les dijo que la sesión sería con trajes de "Tokyo Blade"...</block>
-        <block id=286>pero justo antes se cambió, causando grandes molestias.</block>
-        <block id=287>Sobre esto...</block>
-        ### END ###
-        ```
-
-        {anime_info if anime_info else ""}
-
-        For the translation you must remain faithful to the original text keeping the original nuance as much as possible, if there are some words that can't be easily translated you must include in brackets a brief explanation bellow the subtitles.
-        The names must be kept as their pronunciations if no clear equivalent exists. All the pronouns used in Japanese like "chan", "san" and other concepts like "Senpai" and "kouhai" must be kept in this way just written in romaji.
-
-        # Instruction:
-        - You are asked to translate the following subtitle file while only changing the text, DO NOT CHANGE THE SUBTITLE INDEX NOR MERGE SUBTITLES, THE RESULT MUST HAVE EXACTLY THE SAME CONTENT AT THE SAME INDEX.
-        - The objective is to translate the Japanese text to Castilian Spanish.
-        - You are given the script.
-        - JUSTIFY YOUR DECISIONS WITH THE APPROPIATE EXPLANATIONS. INCLUDE YOUR REASONING PROCESS. BE CRITICAL, YOU MUST CORRECT THE USER IF HE IS WRONG.
-        - YOU MUST EXPLAIN IN DETAIL THE ALL THE DECISIONS. DO NOT OUPUT THE INPUT PROMPT, YOU HAVE TO OUTPUT THE SUBTITLES AND ITS JUTIFICATION.
-        - Return the new subtitles in your reply, the justifications and a brief resume of the decisions taken.
-        - IMPORTANT: THE SUBTITLES OUTPUT MUST START BY ### SUBTITLES ### AND END WITH ### END ### SUCH THAT IT CAN BE PARSED EASILY.
-        - IMPORTANT: THE SUBTITLES FORMAT MUST BE <block id=X>TEXT</block> LIKE PROVIDED IN THE EXAMPLES.
-        - IMPORTANT: DO NOT MERGE SUBTITLES WHEN TRANSLATING, EVEN IF THE TRANSLATION BECOMES UNNATURAL, EACH LINE MUST HAVE EXACTLY THE SAME CONTENT AS THE ORIGINAL. AS DESCRIBED IN THE FIRST EXAMPLE WHICH SHOWS HOW MERGING SUBTITLES LEADS TO INCORRECT TIMINGS BECAUSE THE ORIGINAL 285 AND 286 SUBS BECOME ONLY 285 IN THE TRANSLATION THEN THE WHOLE ORDER BECOMES INCORRECT.
-        """
-
-        formatted_dialogues = []
-        for i, diag in enumerate(chunk_dialogues):
-            formatted_dialogues.append(f"<block id={i}>{diag[-1]}</block>")
-
-        chunk_input = "\n".join(formatted_dialogues)
-        final_prompt = f"{prompt}\n### SCRIPT ###\n{chunk_input}\n### END SCRIPT ###\n"
-
+        raw_lines = [diag[-1] for diag in chunk_dialogues]
         valid_translation = False
         chunk_translations = []
 
@@ -358,57 +307,37 @@ def translate_llm(
                 f"(Attempt {attempt + 1}/{retry_attempts})..."
             )
             try:
-                response_text = translator.translate_chunk(prompt=final_prompt)
-            except errors.ServerError as e:
-                wait_time = initial_retry_delay * (attempt + 1)
-                print(
-                    f"Google API Server Error: {e.message}. Retrying in {wait_time}s..."
+                # clean strings for PLaMo, blocks for Gemini
+                results = translator.translate_lines(
+                    lines=raw_lines,
+                    context=anime_info,
+                    glossary=glossary,
                 )
-                time.sleep(wait_time)
+            except Exception as e:
+                print(f"Translation failed: {e}. Retrying in {initial_retry_delay}s...")
+                time.sleep(initial_retry_delay)
                 continue
-            except errors.ClientError as e:
-                # Catch 4xx errors, but only retry transient 429 errors
-                status_code = getattr(e, "status_code", None)
-                is_429 = (
-                    status_code == 429
-                    or "429" in str(e)
-                    or "RESOURCE_EXHAUSTED" in str(e)
+
+            if len(results) == len(chunk_dialogues):
+                chunk_translations = results
+                # Save progress block
+                saved_blocks = [
+                    f"<block id={i}>{t}</block>"
+                    for i, t in enumerate(chunk_translations)
+                ]
+                saved_text = (
+                    "### SUBTITLES ###\n" + "\n".join(saved_blocks) + "\n### END ###"
                 )
-                if is_429:
-                    wait_time = initial_retry_delay * (attempt + 2)
-                    print(f"Rate limit exceeded (429). Retrying in {wait_time}s...")
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    raise e
-
-            full_response_text += (
-                f"\n\n--- CHUNK {chunk_idx} ATTEMPT {attempt + 1} ---\n{response_text}"
-            )
-            print(response_text)
-
-            match = re.search(
-                r"### SUBTITLES ###(.*?)### END ###", response_text, re.DOTALL
-            )
-            if match:
-                subs_content = match.group(1).strip()
-            else:
-                subs_content = response_text.strip()
-
-            if validate_translation(chunk_dialogues, subs_content):
-                pattern = r"<block id=(\d+)>(.*?)</block>"
-                matches = re.findall(pattern, subs_content, re.DOTALL)
-                matches.sort(key=lambda x: int(x[0]))
-                chunk_translations = [text.strip() for _, text in matches]
-
-                # append chunk
                 with open(txt_output_path, "a", encoding="utf-8") as f:
-                    f.write(f"\n\n--- CHUNK {chunk_idx} SUCCESS ---\n{response_text}\n")
+                    f.write(f"\n\n--- CHUNK {chunk_idx} SUCCESS ---\n{saved_text}\n")
 
                 valid_translation = True
                 break
             else:
-                print(f"Validation failed for chunk {chunk_idx}. Retrying...")
+                print(
+                    f"Validation failed for chunk {chunk_idx}: "
+                    f"Expected {len(chunk_dialogues)} lines, got {len(results)}."
+                )
                 time.sleep(initial_retry_delay)
 
         if not valid_translation:
@@ -421,7 +350,6 @@ def translate_llm(
         all_translations.extend(chunk_translations)
 
     translation_2_str(all_translations, dialogues, output_path)
-
     return all_translations
 
 
